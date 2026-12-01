@@ -600,7 +600,14 @@ type AiAnalysisRecord struct {
 	Status     string    `gorm:"size:20" json:"status"` // success / failed
 	Error      string    `gorm:"size:500" json:"error"`
 	DurationMs int64     `json:"duration_ms"`
-	CreatedAt  time.Time `json:"created_at"`
+	// token 用量统计：由 SDK 的 usage 汇总写入，若模型不返回 usage 则基于字符数估算。
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	TotalTokens      int     `json:"total_tokens"`
+	CostEst          float64 `json:"cost_est"`                        // 估算成本（USD）
+	TokensEstimated  bool    `json:"tokens_estimated"`               // true 表示 token 为字符数估算值
+	LogsJSON         string  `gorm:"type:text" json:"logs_json"`     // 原始日志/上下文留档
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // FlashAICheckConfig FlashAI 检查项配置：一条 = 一个可执行的定向诊断动作。
@@ -855,6 +862,25 @@ func (e *ExternalAlertSource) AfterFind(*gorm.DB) error {
 	return nil
 }
 
+// AggregationNotifyRule 聚合通知规则：告警按规则收集到时间窗口，窗口到期后
+// 合并成一张卡片推送，替代逐条刷屏。AI 分析按规则独立开关：
+// 开启时 flush 前对整批告警做一次根因分析并附在卡片中，关闭则纯聚合。
+// SourceIDs/ChannelIDs 为 CSV（空=全部）；GroupBy 支持 alertname/severity/instance/source 组合。
+type AggregationNotifyRule struct {
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	Name              string    `gorm:"size:100;not null" json:"name"`
+	Enabled           bool      `gorm:"default:true" json:"enabled"`
+	SourceIDs         string    `gorm:"size:500" json:"source_ids"`                          // CSV，空=全部告警源
+	ChannelIDs        string    `gorm:"size:500" json:"channel_ids"`                         // CSV，空=全部启用渠道
+	WindowSeconds     int       `gorm:"default:120" json:"window_seconds"`                   // 聚合窗口（秒）
+	GroupBy           string    `gorm:"size:200;default:'alertname'" json:"group_by"`        // 聚合维度 CSV
+	SeverityFilter    string    `gorm:"size:100" json:"severity_filter"`                     // CSV，空=全部
+	RuleNamePattern   string    `gorm:"size:300" json:"rule_name_pattern"`                   // 规则名子串匹配，空=全部
+	AIAnalysisEnabled bool      `gorm:"default:false" json:"ai_analysis_enabled"`            // 按规则开关 AI 根因分析
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 // ExternalRule 从外部平台同步的告警规则（只读展示，不参与本地评估）
 type ExternalRule struct {
 	ID         uint      `gorm:"primaryKey" json:"id"`
@@ -902,6 +928,40 @@ type PortScanResult struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// HuaweiCloudConfig 华为云 API 独立配置（业务透视页专用）。
+// 与外部告警源解耦：外部告警源是 webhook/规则同步，本配置用于查 CES/ELB/ECS 资源树。
+// AK/SK 保存时加密，读出时解密，列表 API 另外做脱敏。
+type HuaweiCloudConfig struct {
+	ID           uint       `gorm:"primaryKey" json:"id"`
+	Name         string     `gorm:"size:100;not null" json:"name"`
+	Region       string     `gorm:"size:50" json:"region"`           // 如 cn-north-4
+	ProjectID    string     `gorm:"size:100" json:"project_id"`      // 华为云项目 ID
+	AccessKey    string     `gorm:"size:300" json:"access_key"`      // AK，加密存储
+	SecretKey    string     `gorm:"size:300" json:"secret_key"`      // SK，加密存储
+	BuTagKey     string     `gorm:"size:100" json:"bu_tag_key"`      // BU 层取自哪个资源标签，默认 所属1
+	EpNameTagKey string     `gorm:"size:100" json:"ep_name_tag_key"` // 项目名标签，默认 Project
+	Enabled      bool       `gorm:"default:true" json:"enabled"`
+	LastTestAt   *time.Time `json:"last_test_at,omitempty"`
+	LastTestOK   bool       `json:"last_test_ok"`
+	LastTestMsg  string     `gorm:"size:300" json:"last_test_msg"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+func (c *HuaweiCloudConfig) BeforeSave(*gorm.DB) error {
+	// AK 与 SK 都加密落库；encryptField 对已加密值幂等，重复保存不会二次加密。
+	c.AccessKey = encryptField(c.AccessKey)
+	c.SecretKey = encryptField(c.SecretKey)
+	return nil
+}
+
+func (c *HuaweiCloudConfig) AfterFind(*gorm.DB) error {
+	// decryptField 对无 enc: 前缀的历史明文原样返回，存量数据平滑兼容。
+	c.AccessKey = decryptField(c.AccessKey)
+	c.SecretKey = decryptField(c.SecretKey)
+	return nil
+}
+
 // AIFeedback AI 结论效果反馈：一条 = 用户对一次 AI 诊断/巡检结论的确认与效果评价。
 // 用于形成"AI 结论 → 人工确认 → 告警下降"的数据飞轮。
 type AIFeedback struct {
@@ -915,6 +975,60 @@ type AIFeedback struct {
 	Operator     string    `gorm:"size:50" json:"operator"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// ApiProbeConfig 业务 API 拨测配置：一条 = 某个后端服务器组下的一个探测项。
+// 同一后端服务器组共享 target + uriPrefix，API 只填相对路径；按 pool_key 分组 CRUD。
+// 注意：target 由管理员配置，属于可信输入；所有接口需 JWT 鉴权，且请求会做 scheme 校验与超时限制。
+type ApiProbeConfig struct {
+	ID       uint   `gorm:"primaryKey" json:"id"`
+	PoolKey  string `gorm:"size:200;index:idx_probe_pool" json:"pool_key"`
+	PoolName string `gorm:"size:200" json:"pool_name"`
+	// ListenerKey/ListenerName 仅作存量兼容别名：写入时同步写入 pool 值，前端不再使用监听器维度。
+	ListenerKey  string `gorm:"size:200;index:idx_probe_listener" json:"listener_key"`
+	ListenerName string `gorm:"size:200" json:"listener_name"`
+	Project      string `gorm:"size:200" json:"project"`
+	ELB          string `gorm:"size:200" json:"elb"`
+	TargetType   string `gorm:"size:20;default:'domain'" json:"target_type"` // domain=公网域名 / internal=内网单机 / ecs_tag=ECS标签动态发现 / as_group=AS伸缩组动态发现
+	Target       string `gorm:"size:400" json:"target"`                      // 静态目标基础 URL；动态类型可留空
+	UriPrefix    string `gorm:"size:300" json:"uri_prefix"`                  // 共享 URI 前缀，如 /quote/v1
+	// 动态目标规则：ecs_tag 按 ECS 标签实时匹配全部主机；as_group 按伸缩组实时查当前实例。
+	// 两者都在每轮探测前重新解析，扩缩容自动生效，无需重配。
+	TagKey        string    `gorm:"size:100" json:"tag_key"`
+	TagValue      string    `gorm:"size:200" json:"tag_value"`
+	ASGroupID     string    `gorm:"size:100" json:"as_group_id"`
+	ASGroupName   string    `gorm:"size:200" json:"as_group_name"`
+	TargetPort    int       `json:"target_port"`                                      // 动态目标探测端口，<=0 时按 80
+	CloudConfigID uint      `gorm:"index:idx_probe_cloud_cfg" json:"cloud_config_id"` // 解析 AS/ECS 用的华为云配置 ID
+	Name          string    `gorm:"size:120" json:"name"`
+	Method        string    `gorm:"size:10" json:"method"`
+	RelPath       string    `gorm:"size:300" json:"rel_path"`
+	ExpectCode    int       `json:"expect_code"`
+	TimeoutMs     int       `json:"timeout_ms"`
+	Enabled       bool      `gorm:"default:true" json:"enabled"`
+	Sort          int       `json:"sort"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// ApiProbeResult 业务 API 拨测结果：每次探测追加一条，查询时按 config_id 取最新 + 近 20 次成功率。
+// 保留策略：同一 config 只留最近 20 条，避免 SQLite 无限增长。
+type ApiProbeResult struct {
+	ID          uint   `gorm:"primaryKey" json:"id"`
+	ConfigID    uint   `gorm:"index:idx_probe_result_cfg" json:"config_id"`
+	PoolKey     string `gorm:"size:200;index:idx_probe_result_pool" json:"pool_key"`
+	ListenerKey string `gorm:"size:200;index:idx_probe_result_listener" json:"listener_key"` // 存量兼容别名
+	TargetType  string `gorm:"size:20" json:"target_type"`
+	Name        string `gorm:"size:120" json:"name"`
+	Method      string `gorm:"size:10" json:"method"`
+	Path        string `gorm:"size:400" json:"path"`
+	Status      string `gorm:"size:10" json:"status"` // ok / fail / timeout
+	Code        int    `json:"code"`
+	LatencyMs   int64  `json:"latency_ms"`
+	ErrorMsg    string `gorm:"size:300" json:"error_msg"`
+	// TargetHost 是动态目标本轮实际探测到的机器（IP:端口 或主机名），静态目标留空。
+	TargetHost string    `gorm:"size:300;index:idx_probe_result_host" json:"target_host"`
+	CheckedAt  time.Time `json:"checked_at"`
 }
 
 func AutoMigrate(db *gorm.DB) error {
@@ -962,6 +1076,10 @@ func AutoMigrate(db *gorm.DB) error {
 		&FiremapTemplate{},
 		&ExternalAlertSource{},
 		&ExternalRule{},
+		&AggregationNotifyRule{},
+		&HuaweiCloudConfig{},
+		&ApiProbeConfig{},
+		&ApiProbeResult{},
 		&InspectionExpectation{},
 		// 敏感端口扫描
 		&PortScanTask{},

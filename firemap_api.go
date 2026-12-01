@@ -1585,6 +1585,10 @@ func (a *AdminAPI) handleFiremapAIAnalyze(w http.ResponseWriter, r *http.Request
 		rec.ModelName = res.ModelName
 		rec.DurationMs = res.Duration.Milliseconds()
 	}
+	// 失败也可能已消耗 token，res 非 nil 时一律统计。
+	if res != nil {
+		piagent.FillTokenUsage(&rec, res)
+	}
 	if database.DB != nil {
 		database.DB.Create(&rec)
 		title := "PromAI 完成 " + fc.Node.Name + " 定向诊断"

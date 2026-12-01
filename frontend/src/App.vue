@@ -14,6 +14,8 @@
 
         <div class="fc-grp">观测</div>
         <a :class="{ on: isActive('/pipeline') }" @click="go('/pipeline')"><span class="ic">⇢</span>告警驱动巡检<span class="caret">›</span></a>
+        <a :class="{ on: isActive('/business-topology') }" @click="go('/business-topology')"><span class="ic">◇</span>业务透视<span class="caret">›</span></a>
+        <a :class="{ on: isActive('/autoscaling') }" @click="go('/autoscaling')"><span class="ic">⇅</span>弹性伸缩 AS<span class="caret">↗</span></a>
         <!-- FEATURE_FLAG: 北极星 / 灭火图暂不开放（未达 Flashcat 效果），恢复时把 SHOW_FIREMAP_SCENE 改为 true -->
         <template v-if="SHOW_FIREMAP_SCENE">
           <a :class="{ on: isActive('/polaris') }" @click="go('/polaris')"><span class="ic">★</span>北极星<span class="caret">›</span></a>
@@ -46,6 +48,7 @@
           <a :class="{ on: isActive('/alert-sources') }" @click="go('/alert-sources')">告警源管理</a>
           <a :class="{ on: isActive('/alert-history') }" @click="go('/alert-history')">告警历史</a>
           <a :class="{ on: isActive('/alert-events') }" @click="go('/alert-events')">事件聚合</a>
+          <a :class="{ on: isActive('/aggregation-notify') }" @click="go('/aggregation-notify')">聚合通知规则</a>
         </div>
         <a :class="{ on: open.tool }" @click="toggle('tool')"><span class="ic">⚙</span>监控工具<span class="caret">{{ open.tool ? '⌄' : '›' }}</span></a>
         <div class="fc-sub" v-show="open.tool">

@@ -17,6 +17,9 @@ type AgentLoopConfig struct {
 	Transport       ai.Transport  `json:"transport"`
 	ThinkingBudgets *ai.ThinkingBudgets `json:"thinkingBudgets"`
 	MaxRetryDelayMs int           `json:"maxRetryDelayMs"`
+	// MaxTurns 限制单次 agent 运行最多执行的 LLM 轮次数（0 表示不限制）。
+	// 防止无头分析陷入「工具调用 -> 再请求」死循环导致 token 失控。
+	MaxTurns int `json:"maxTurns"`
 
 	ConvertToLLM     func(messages []ai.Message) ([]ai.Message, error)
 	TransformContext func(messages []ai.Message, ctx context.Context) ([]ai.Message, error)
@@ -123,6 +126,11 @@ func runLoop(
 ) {
 	firstTurn := true
 
+	// turns 统计已完成的 LLM 轮次；totalUsage 累计各轮 token 用量，随 AgentEventEnd 透出。
+	turns := 0
+	var totalUsage ai.Usage
+	maxTurns := config.MaxTurns
+
 	var pendingMessages []ai.Message
 	if config.GetSteeringMessages != nil {
 		msgs, _ := config.GetSteeringMessages()
@@ -134,6 +142,16 @@ func runLoop(
 		var steeringAfterTools []ai.Message
 
 		for hasMoreToolCalls || len(pendingMessages) > 0 {
+			// 轮次上限：达到上限后不再发起新的 LLM 请求，直接结束并带上原因。
+			if maxTurns > 0 && turns >= maxTurns {
+				stream.Push(&AgentEventEnd{
+					Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages,
+					Usage: totalUsage, Turns: turns, StopReason: "max_turns",
+				})
+				stream.End(newMessages)
+				return
+			}
+
 			if !firstTurn {
 				stream.Push(&AgentEventTurnStart{Type: AGENT_MESSAGE_EVENT_TURN_START})
 			} else {
@@ -152,7 +170,7 @@ func runLoop(
 
 			message, err := streamAssistantResponse(currentContext, config, ctx, stream, streamFn)
 			if err != nil {
-				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages})
+				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages, Usage: totalUsage, Turns: turns})
 				stream.End(newMessages)
 				return
 			}
@@ -161,10 +179,18 @@ func runLoop(
 
 			assistantMsg, ok := message.(*ai.AssistantMessage)
 			if !ok {
-				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages})
+				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages, Usage: totalUsage, Turns: turns})
 				stream.End(newMessages)
 				return
 			}
+
+			// 累计本轮 token 用量与轮次数。
+			turns++
+			totalUsage.Input += assistantMsg.Usage.Input
+			totalUsage.Output += assistantMsg.Usage.Output
+			totalUsage.CacheRead += assistantMsg.Usage.CacheRead
+			totalUsage.CacheWrite += assistantMsg.Usage.CacheWrite
+			totalUsage.TotalTokens += assistantMsg.Usage.TotalTokens
 
 			if assistantMsg.StopReason == ai.StopReasonError || assistantMsg.StopReason == ai.StopReasonAborted {
 				stream.Push(&AgentEventTurnEnd{
@@ -172,7 +198,7 @@ func runLoop(
 					Message:     message,
 					ToolResults: []ai.ToolResultMessage{},
 				})
-				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages})
+				stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages, Usage: totalUsage, Turns: turns})
 				stream.End(newMessages)
 				return
 			}
@@ -232,7 +258,7 @@ func runLoop(
 		break
 	}
 
-	stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages})
+	stream.Push(&AgentEventEnd{Type: AGENT_MESSAGE_EVENT_AGENT_END, Messages: newMessages, Usage: totalUsage, Turns: turns})
 	stream.End(newMessages)
 }
 

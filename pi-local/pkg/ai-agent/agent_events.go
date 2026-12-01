@@ -20,6 +20,13 @@ func (e *AgentEventStart) GetType() string {
 type AgentEventEnd struct {
 	Type     string         `json:"type"`
 	Messages []ai.Message `json:"messages"`
+	// Usage 本次 agent 运行累计的 token 用量（跨所有轮次求和）。
+	// 供上层（如无头 AI 分析）统计成本；普通会话忽略即可。
+	Usage ai.Usage `json:"usage"`
+	// Turns 实际执行的 LLM 轮次数；若因 MaxTurns 提前终止，此值等于上限。
+	Turns int `json:"turns"`
+	// StopReason 终止原因："" 正常 / "max_turns" 达到轮次上限。
+	StopReason string `json:"stopReason,omitempty"`
 }
 
 func (e *AgentEventEnd) GetType() string {

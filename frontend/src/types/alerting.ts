@@ -404,3 +404,19 @@ export interface DenoiseConfig {
   storm_threshold: number
   resource_labels: string[]
 }
+
+// ===== 聚合通知规则（适配器 + 按规则 AI 开关） =====
+export interface AggregationNotifyRule {
+  id?: number
+  name: string
+  enabled: boolean
+  source_ids: string // CSV 告警源 ID，空=全部
+  channel_ids: string // CSV 通知渠道 ID，空=全部启用
+  window_seconds: number // 聚合窗口（秒），默认 120
+  group_by: string // 聚合维度 CSV：alertname/severity/instance/source/labels.xxx
+  severity_filter: string // CSV，空=全部
+  rule_name_pattern: string // 规则名子串匹配，空=全部
+  ai_analysis_enabled: boolean // 按规则开关 AI 根因分析
+  created_at?: string
+  updated_at?: string
+}

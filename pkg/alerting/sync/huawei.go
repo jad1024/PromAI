@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -54,12 +55,58 @@ type cesAlarm struct {
 }
 
 type cesListResponse struct {
-	Alarms       []cesAlarm `json:"alarms"`
-	MetaData     struct {
+	Alarms   []cesAlarm `json:"alarms"`
+	MetaData struct {
 		Count  int    `json:"count"`
 		Marker string `json:"marker"`
 		Total  int    `json:"total"`
 	} `json:"meta_data"`
+}
+
+// ValidateHuaweiAPIURL 校验发往华为云的请求 URL：必须 HTTPS、无 userinfo、
+// 无端口，且域名为 myhuaweicloud.com 或其子域。
+// 目的：防止配置里的 endpoint / region 被填成外部地址，把带 AK 与 HMAC 签名的
+// Authorization 头发到非华为云主机（SSRF / 凭证外泄）。所有对外请求前都必须调用。
+func ValidateHuaweiAPIURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("华为云 endpoint 不是合法 URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("华为云 endpoint 必须使用 HTTPS（当前 scheme=%q）", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("华为云 endpoint 不允许携带用户名/密码")
+	}
+	if u.Port() != "" {
+		return fmt.Errorf("华为云 endpoint 不允许指定端口")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "myhuaweicloud.com" && !strings.HasSuffix(host, ".myhuaweicloud.com") {
+		return fmt.Errorf("华为云 endpoint 域名必须为 myhuaweicloud.com 或其子域（当前 %q）", host)
+	}
+	return nil
+}
+
+// normalizeCESEndpoint 校验并规范化 CES endpoint，只保留 scheme + host，
+// 丢弃配置里的 path / query / fragment，避免拼接出非预期地址。
+// 留空时按 region 生成默认地址；兼容用户只填域名（自动补 https）。
+func normalizeCESEndpoint(raw, region string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = "https://ces." + region + ".myhuaweicloud.com"
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	if err := ValidateHuaweiAPIURL(raw); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	return "https://" + strings.ToLower(u.Hostname()), nil
 }
 
 func syncHuaweiCloudRules(ctx context.Context, source *database.ExternalAlertSource) (created, updated, total int, err error) {
@@ -74,11 +121,10 @@ func syncHuaweiCloudRules(ctx context.Context, source *database.ExternalAlertSou
 	if projectID == "" {
 		return 0, 0, 0, fmt.Errorf("华为云 project_id 未配置")
 	}
-	endpoint := source.URL
-	if endpoint == "" {
-		endpoint = "https://ces." + region + ".myhuaweicloud.com"
+	endpoint, err := normalizeCESEndpoint(source.URL, region)
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	endpoint = strings.TrimRight(endpoint, "/")
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	var all []cesAlarm
@@ -93,7 +139,7 @@ func syncHuaweiCloudRules(ctx context.Context, source *database.ExternalAlertSou
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		if err := signHWSRequest(req, region, projectID, source.AccessKey, source.SecretKey); err != nil {
+		if err := SignHWSRequest(req, region, projectID, source.AccessKey, source.SecretKey); err != nil {
 			return 0, 0, 0, err
 		}
 		resp, err := client.Do(req)
@@ -179,27 +225,22 @@ func cesSeverity(level int) string {
 
 // ---------- 华为云 AK/SK 签名（SDK-HMAC-SHA256） ----------
 
-func signHWSRequest(req *http.Request, region, projectID, ak, sk string) error {
+// SignHWSRequest 为华为云 API 请求添加 SDK-HMAC-SHA256 签名头。
+// 导出给业务树等模块复用；projectID 参与签名预留，当前签名头仅含 host 与 x-sdk-date。
+func SignHWSRequest(req *http.Request, region, projectID, ak, sk string) error {
 	now := time.Now().UTC()
 	xSdkDate := now.Format("20060102T150405Z")
 	req.Header.Set("X-Sdk-Date", xSdkDate)
 
-	// CanonicalRequest
-	method := req.Method
-	canonicalURI := req.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	canonicalQuery := canonicalQueryString(req.URL.RawQuery)
-
-	// 参与签名的 headers：host + x-sdk-date
-	host := req.URL.Host
-	canonicalHeaders := "host:" + strings.TrimSpace(host) + "\n" + "x-sdk-date:" + xSdkDate + "\n"
-	signedHeaders := "host;x-sdk-date"
-
-	canonicalRequest := strings.Join([]string{
-		method, canonicalURI, canonicalQuery, canonicalHeaders, signedHeaders,
-	}, "\n")
+	canonicalRequest, signedHeaders := BuildHWSCanonicalRequest(
+		req.Method,
+		req.URL.EscapedPath(),
+		canonicalQueryString(req.URL.RawQuery),
+		map[string]string{
+			"host":       req.URL.Host,
+			"x-sdk-date": xSdkDate,
+		},
+	)
 	canonicalRequestHash := sha256Hex(canonicalRequest)
 
 	// StringToSign
@@ -213,6 +254,105 @@ func signHWSRequest(req *http.Request, region, projectID, ak, sk string) error {
 	auth := fmt.Sprintf("SDK-HMAC-SHA256 Access=%s, SignedHeaders=%s, Signature=%s", ak, signedHeaders, signature)
 	req.Header.Set("Authorization", auth)
 	return nil
+}
+
+// BuildHWSCanonicalRequest 按华为云 SDK-HMAC-SHA256 规范构造 CanonicalRequest。
+//
+// 两个历史坑（缺任一个都会导致 IAM 返回 401 verify ak sk signature failed）：
+//  1. CanonicalURI 必须以 "/" 结尾。华为云服务端验签时会把路径规范化成带尾斜杠的形式
+//     （官方示例签名 /v1/{pid}/vpcs/，而实际 curl 请求是 /v1/{pid}/vpcs?...）。
+//  2. CanonicalRequest 共 6 段，最后一段必须是 RequestPayload 的 SHA-256；
+//     GET 空 body 也要拼空串哈希 e3b0c442...，不能省略。
+//
+// canonicalHeaders 自身以 "\n" 结尾，strings.Join 再加一个 "\n" 形成官方示例中的空行，
+// 这是规范的一部分，不要"优化"掉。
+func BuildHWSCanonicalRequest(method, canonicalURI, canonicalQuery string, headers map[string]string) (string, string) {
+	// GET / 空 body：RequestPayload 用空字符串哈希，保持向后兼容（含官方向量测试）。
+	return BuildHWSCanonicalRequestWithPayload(method, canonicalURI, canonicalQuery, headers, "")
+}
+
+// BuildHWSCanonicalRequestWithPayload 与 BuildHWSCanonicalRequest 相同，
+// 但 RequestPayload 段使用传入 body 的 SHA-256，供 POST（如 CES 批量查询指标）签名使用。
+// 华为云服务端验签会用实际请求体重算该哈希，GET 必须传空串。
+func BuildHWSCanonicalRequestWithPayload(method, canonicalURI, canonicalQuery string, headers map[string]string, payload string) (string, string) {
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	if !strings.HasSuffix(canonicalURI, "/") {
+		canonicalURI += "/"
+	}
+
+	normalized := make(map[string]string, len(headers))
+	keys := make([]string, 0, len(headers))
+	for k, v := range headers {
+		lk := strings.ToLower(k)
+		normalized[lk] = v
+		keys = append(keys, lk)
+	}
+	sort.Strings(keys)
+	// 参数名不可重复；重复时保留最后一个值（实际调用不会出现）
+	keys = uniqueSorted(keys)
+
+	var canonicalHeaders strings.Builder
+	for _, k := range keys {
+		canonicalHeaders.WriteString(k)
+		canonicalHeaders.WriteString(":")
+		canonicalHeaders.WriteString(strings.TrimSpace(normalized[k]))
+		canonicalHeaders.WriteString("\n")
+	}
+	signedHeaders := strings.Join(keys, ";")
+
+	return strings.Join([]string{
+		method,
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders.String(),
+		signedHeaders,
+		sha256Hex(payload), // RequestPayload: POST 必须是真实 body 的哈希
+	}, "\n"), signedHeaders
+}
+
+// SignHWSRequestWithBody 为带请求体的华为云 API（POST）添加 SDK-HMAC-SHA256 签名头。
+// body 必须与实际发送的请求体字节完全一致，否则服务端验签 401。
+func SignHWSRequestWithBody(req *http.Request, region, projectID, ak, sk string, body []byte) error {
+	now := time.Now().UTC()
+	xSdkDate := now.Format("20060102T150405Z")
+	req.Header.Set("X-Sdk-Date", xSdkDate)
+	req.Header.Set("Content-Type", "application/json")
+
+	canonicalRequest, signedHeaders := BuildHWSCanonicalRequestWithPayload(
+		req.Method,
+		req.URL.EscapedPath(),
+		canonicalQueryString(req.URL.RawQuery),
+		map[string]string{
+			"host":       req.URL.Host,
+			"x-sdk-date": xSdkDate,
+		},
+		string(body),
+	)
+	canonicalRequestHash := sha256Hex(canonicalRequest)
+	stringToSign := "SDK-HMAC-SHA256\n" + xSdkDate + "\n" + canonicalRequestHash
+
+	mac := hmac.New(sha256.New, []byte(sk))
+	mac.Write([]byte(stringToSign))
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	auth := fmt.Sprintf("SDK-HMAC-SHA256 Access=%s, SignedHeaders=%s, Signature=%s", ak, signedHeaders, signature)
+	req.Header.Set("Authorization", auth)
+	return nil
+}
+
+func uniqueSorted(keys []string) []string {
+	if len(keys) <= 1 {
+		return keys
+	}
+	out := keys[:1]
+	for _, k := range keys[1:] {
+		if k != out[len(out)-1] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 func canonicalQueryString(rawQuery string) string {

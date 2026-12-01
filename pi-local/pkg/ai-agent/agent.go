@@ -70,6 +70,8 @@ type AgentOptions struct {
 	ThinkingBudgets  *ai.ThinkingBudgets
 	Transport        ai.Transport
 	MaxRetryDelayMs  int
+	// MaxTurns 单次运行最大 LLM 轮次数，0 表示不限制（默认交互会话不限制）。
+	MaxTurns int
 }
 
 // Agent 代理类
@@ -90,6 +92,7 @@ type Agent struct {
 	thinkingBudgets  *ai.ThinkingBudgets
 	transport        ai.Transport
 	maxRetryDelayMs  int
+	maxTurns         int
 	ctx              context.Context
 	cancel           context.CancelFunc
 }
@@ -157,6 +160,9 @@ func NewAgent(opts ...AgentOptions) *Agent {
 		if opt.MaxRetryDelayMs > 0 {
 			agent.maxRetryDelayMs = opt.MaxRetryDelayMs
 		}
+		if opt.MaxTurns > 0 {
+			agent.maxTurns = opt.MaxTurns
+		}
 	}
 
 	return agent
@@ -222,6 +228,17 @@ func (a *Agent) SetMaxRetryDelayMs(delay int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.maxRetryDelayMs = delay
+}
+
+// SetMaxTurns 设置单次运行最大 LLM 轮次数（0 表示不限制）。
+// 无头分析等后台任务应设置为有限值，防止工具调用死循环烧 token。
+func (a *Agent) SetMaxTurns(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n < 0 {
+		n = 0
+	}
+	a.maxTurns = n
 }
 
 // Subscribe 订阅代理事件
@@ -571,6 +588,7 @@ func (a *Agent) runLoop(ctx context.Context, messages []ai.Message, options *str
 		Transport:        a.transport,
 		ThinkingBudgets:  a.thinkingBudgets,
 		MaxRetryDelayMs:  a.maxRetryDelayMs,
+		MaxTurns:         a.maxTurns,
 		ConvertToLLM:     a.convertToLLM,
 		TransformContext: a.transformContext,
 		GetApiKey:        a.getApiKey,

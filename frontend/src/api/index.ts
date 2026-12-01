@@ -343,6 +343,14 @@ export const syncAlertSource = (id: number) => api.post<ExternalSyncResult>(`/al
 export const getAlertSourceRules = (id: number, params?: { page?: number; page_size?: number }) =>
   api.get<{ total: number; page: number; page_size: number; rules: ExternalRule[] }>(`/alert-sources/${id}/rules`, { params })
 
+// ===== 聚合通知规则（适配器 + 按规则 AI 开关） =====
+import type { AggregationNotifyRule } from '../types/alerting'
+export const getAggregationNotifyRules = () => api.get<AggregationNotifyRule[]>('/aggregation-notify-rules')
+export const createAggregationNotifyRule = (r: AggregationNotifyRule) => api.post<AggregationNotifyRule>('/aggregation-notify-rules', r)
+export const updateAggregationNotifyRule = (id: number, r: Partial<AggregationNotifyRule>) => api.put<AggregationNotifyRule>(`/aggregation-notify-rules/${id}`, r)
+export const deleteAggregationNotifyRule = (id: number) => api.delete(`/aggregation-notify-rules/${id}`)
+export const getAggNotifyAdapters = () => api.get<{ types: string[] }>('/aggregation-notify-rules/adapters')
+
 // 手动结束一条活跃告警（含外部告警）
 export const resolveAlertInstance = (fingerprint: string) =>
   api.post<{ message: string; fingerprint: string }>(`/alert/instances/${fingerprint}/resolve`)
@@ -584,6 +592,19 @@ export const getRecentTraces = (p?: { start?: string; end?: string; field?: stri
 export const getTraceByID = (id: string, p?: { start?: string; end?: string; field?: string }) =>
   api.get<{ trace_id: string; spans: TraceSpan[]; count: number }>('/trace/by-id', { params: { id, ...(p || {}) } })
 
+export interface ServiceDepNode { name: string; call_count: number; called_count: number; errors: number }
+export interface ServiceDepEdge { from: string; to: string; count: number; errors: number }
+export interface ServiceDepResponse {
+  nodes: ServiceDepNode[]
+  edges: ServiceDepEdge[]
+  traces: number
+  configured: boolean
+  field?: string
+  window?: string
+}
+export const getServiceDependencies = (p?: { start?: string; end?: string; limit?: number; min_count?: number; field?: string }) =>
+  api.get<ServiceDepResponse>('/trace/service-deps', { params: p || {} })
+
 // ===== 北极星（Polaris）：业务核心指标故障发现入口 =====
 export interface PBusinessView {
   id: number; name: string; description: string; owner: string; team: string
@@ -685,3 +706,227 @@ export const batchDeleteReports = (payload: CleanupPayload) =>
   api.post<CleanupResult>('/report-records/batch-delete', payload)
 export const batchDeleteInspectRecords = (payload: CleanupPayload) =>
   api.post<CleanupResult>('/inspect/records/batch-delete', payload)
+
+// ===== 业务透视：华为云资源树（BU→项目→ELB→后端组→主机）=====
+export interface HWCloudConfig {
+  id?: number
+  name: string
+  region: string
+  project_id: string
+  access_key: string
+  secret_key: string
+  bu_tag_key?: string
+  ep_name_tag_key?: string
+  enabled?: boolean
+  last_test_at?: string | null
+  last_test_ok?: boolean
+  last_test_msg?: string
+}
+export interface HWTopoMember { id: string; name: string; address: string; port: number }
+export interface HWTopoNode {
+  id: string
+  name: string
+  type: 'bu' | 'project' | 'elb' | 'pool' | 'host'
+  status: 'crit' | 'warn' | 'ok'
+  meta: string
+  cpu?: number
+  mem?: number
+  // 监听器节点的真实后端 ECS ID，用于「监听器 ↔ 主机」一一对应
+  member_ids?: string[]
+  // 后端组节点的单台成员地址，用于「内网单机」探测目标
+  members?: HWTopoMember[]
+  children: HWTopoNode[]
+}
+export interface HWTopoResponse {
+  config_id: number
+  updated_at: string
+  from_cache: boolean
+  error?: string
+  kpi: { bu_count: number; project_count: number; elb_count: number; host_count: number; abnormal: number }
+  tree: HWTopoNode[]
+}
+export const getHWConfigs = () =>
+  api.get<{ items: HWCloudConfig[] }>('/huawei/configs')
+export const saveHWConfig = (config: HWCloudConfig) =>
+  api.post<{ ok: boolean; id: number }>('/huawei/configs', config)
+export const deleteHWConfig = (id: number) =>
+  api.delete(`/huawei/configs/${id}`)
+export const testHWConfig = (payload: Partial<HWCloudConfig> & { id?: number }) =>
+  api.post<{ ok: boolean; message: string }>('/huawei/test', payload)
+export const getHWTopology = (configId: number, refresh = false) =>
+  api.get<HWTopoResponse>('/huawei/topology', { params: { config_id: configId, refresh: refresh ? 1 : 0 } })
+
+// 华为云 CES 真实流量 / 负载指标
+export interface HWMetricsPoint { t: number; v: number }
+export interface HWMetricsHost { id: string; name: string; cpu: number; mem: number }
+// 单个 ELB 监听器的出入网速率（CES 正确的 lbaas_* 双维度，Byte/s）。
+export interface HWMetricsListener {
+  id: string
+  elb_id: string
+  name: string
+  port: number
+  in_bps: number
+  out_bps: number
+}
+// 单个 ELB 的内外网实时流量与昨日同期环比（Byte/s、%）。
+export interface HWMetricsELB {
+  id: string
+  name: string
+  eip?: string
+  in_bps: number
+  out_bps: number
+  public_in_bps: number
+  public_out_bps: number
+  private_in_bps: number
+  private_out_bps: number
+  bandwidth_mbps: number       // 该 ELB 带宽规格（Mbit/s），0=云 API 未上报
+  in_mbps: number              // 当前总入网带宽 Mbit/s
+  out_mbps: number             // 当前总出网带宽 Mbit/s
+  in_usage_pct: number         // 总入网使用率 %，-1=无规格
+  out_usage_pct: number        // 总出网使用率 %，-1=无规格
+  public_in_usage_pct: number  // 公网入网使用率 %，-1=无规格
+  public_out_usage_pct: number // 公网出网使用率 %，-1=无规格
+  in_change: number | null       // null=基准为 0 不可比（前端显示「—」、不告警）
+  out_change: number | null
+  public_in_change: number | null
+  public_out_change: number | null
+  private_in_change: number | null
+  private_out_change: number | null
+  public_available: boolean
+}
+export interface HWMetricsResponse {
+  ok: boolean
+  has_data: boolean
+  reason?: string
+  region?: string
+  eip?: string
+  bandwidth?: string
+  elb_count: number
+  host_count: number
+  updated_at: string
+  from: number
+  to: number
+  period: string
+  unit?: string
+  compare?: 'dod' | 'wow'       // 环比基准：dod=昨日同期 / wow=上周同日（默认）
+  compare_label?: string        // 基准中文说明，后端给出，前端直接展示
+  in_series: HWMetricsPoint[]
+  out_series: HWMetricsPoint[]
+  in_current: number
+  out_current: number
+  concurrency: number
+  qps: number
+  hosts: HWMetricsHost[]
+  listeners: HWMetricsListener[]
+  elbs: HWMetricsELB[]
+}
+export const getHWMetrics = (configId: number, refresh = false, compare: 'dod' | 'wow' = 'wow') =>
+  api.get<HWMetricsResponse>('/huawei/metrics', { params: { config_id: configId, refresh: refresh ? 1 : 0, compare } })
+
+// ---- 业务透视 AI 根因分析 ----
+export interface HWAIResource {
+  name: string
+  level: string
+  status: string
+  parent: string
+  sub?: string
+  faults?: string[]
+  all_faults?: string[]
+  in_bps?: number
+  out_bps?: number
+  public_in_bps?: number
+  public_out_bps?: number
+  private_in_bps?: number
+  private_out_bps?: number
+  in_change?: number | null
+  out_change?: number | null
+  cpu?: number | null
+  mem?: number | null
+}
+export interface HWAIBody {
+  config_id: number
+  scope: string
+  resources: HWAIResource[]
+  probes: Array<{ name: string; host: string; status: string; detail: string }>
+  prompt?: string
+}
+export interface HWAIResponse {
+  success: boolean
+  text?: string
+  model?: string
+  ref_id?: string
+  at?: string
+  error?: string
+  stats?: { total: number; crit: number; warn: number }
+}
+export const triggerHuaweiAIAnalyze = (body: HWAIBody) =>
+  api.post<HWAIResponse>('/huawei/ai-analyze', body, { timeout: 180000 })
+
+// ---- 业务 API 主动拨测 ----
+export interface ProbeConfigItem {
+  name: string
+  method: string
+  rel_path: string
+  expect: number
+  timeout: number
+  enabled: boolean
+}
+export type ProbeTargetType = 'domain' | 'internal' | 'ecs_tag' | 'as_group'
+export interface ProbeConfigGroup {
+  pool_key: string
+  pool_name: string
+  listener_key?: string
+  listener_name?: string
+  project: string
+  elb: string
+  target_type: ProbeTargetType
+  target: string
+  uri_prefix: string
+  cloud_config_id?: number
+  tag_key?: string
+  tag_value?: string
+  as_group_id?: string
+  as_group_name?: string
+  target_port?: number
+  configs: ProbeConfigItem[]
+}
+export interface ProbeResultItem {
+  key: string
+  config_id: number
+  pool_key: string
+  listener_key?: string
+  target_type: ProbeTargetType
+  name: string
+  method: string
+  path: string
+  status: 'ok' | 'fail' | 'timeout'
+  code: number
+  latency: number
+  rate: number
+  checked_at: string
+  target: string
+  target_host?: string
+}
+export interface ProbeTargetCatalog {
+  tags: Array<{ key: string; value: string; count: number }>
+  groups: Array<{ id: string; name: string; status: string; count: number }>
+  ecs_error?: string
+  as_error?: string
+}
+export const getProbeTargets = (configId: number) =>
+  api.get<ProbeTargetCatalog>('/probe/targets', { params: { config_id: configId } })
+export const getProbeConfigs = () =>
+  api.get<{ items: ProbeConfigGroup[] }>('/probe/configs')
+export const saveProbeConfig = (group: ProbeConfigGroup) =>
+  api.post<{ ok: boolean; saved: number }>('/probe/configs', group)
+export const deleteProbeConfig = (key: string) =>
+  api.delete('/probe/configs', { params: { key } })
+export const getProbeResults = () =>
+  api.get<{ items: ProbeResultItem[]; checked_at: string; total: number }>('/probe/results')
+export const runProbe = (keys?: string[]) =>
+  api.post<{ ok: boolean; checked: number; items: ProbeResultItem[]; checked_at: string }>('/probe/run', keys ? { keys } : {})
+// 主动拨测周期设置：interval_sec=0 表示关闭主动拨测（仅手动立即拨测）
+export const getProbeSettings = () =>
+  api.get<{ interval_sec: number }>('/probe/settings')
+export const saveProbeSettings = (intervalSec: number) =>
+  api.post<{ ok: boolean; interval_sec: number }>('/probe/settings', { interval_sec: intervalSec })

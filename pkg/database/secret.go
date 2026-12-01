@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 
 	"PromAI/pkg/crypto"
+
+	"gorm.io/gorm"
 )
 
 // storeKey 全局数据加密密钥，由 main 包在启动时通过 SetStoreKey 注入
@@ -86,6 +88,29 @@ func MigrateSecrets() error {
 		}
 		if len(updates) > 0 {
 			if err := DB.Model(&ExternalAlertSource{}).Where("id = ?", e.ID).Updates(updates).Error; err != nil {
+				return err
+			}
+			migrated++
+		}
+	}
+	// 业务透视华为云配置（AK/SK）：必须用 SkipHooks 读取原始存储值，
+	// 否则 AfterFind 会自动解密，导致 crypto.IsEncrypted 误判为明文、每次启动重复加密。
+	var hwCfgs []HuaweiCloudConfig
+	if err := DB.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "access_key", "secret_key").Find(&hwCfgs).Error; err != nil {
+		return err
+	}
+	for _, c := range hwCfgs {
+		updates := map[string]any{}
+		if c.AccessKey != "" && !crypto.IsEncrypted(c.AccessKey) {
+			updates["access_key"] = encryptField(c.AccessKey)
+		}
+		if c.SecretKey != "" && !crypto.IsEncrypted(c.SecretKey) {
+			updates["secret_key"] = encryptField(c.SecretKey)
+		}
+		if len(updates) > 0 {
+			if err := DB.Session(&gorm.Session{SkipHooks: true}).Model(&HuaweiCloudConfig{}).
+				Where("id = ?", c.ID).Updates(updates).Error; err != nil {
 				return err
 			}
 			migrated++

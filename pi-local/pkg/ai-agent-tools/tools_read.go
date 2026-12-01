@@ -227,7 +227,7 @@ func (t *ReadTool) readText(path string, offset, limit int) (*agent.AgentToolRes
 	if truncation.FirstLineExceeds {
 		firstLineSize := FormatSize(len(allLines[startLine]))
 		outputText = fmt.Sprintf("[Line %d is %s, exceeds %s limit. Use bash: sed -n '%dp' %s | head -c %d]",
-			startLine+1, firstLineSize, FormatSize(DEFAULT_MAX_BYTES), path, DEFAULT_MAX_BYTES)
+			startLine+1, firstLineSize, FormatSize(DEFAULT_MAX_BYTES), startLine+1, path, DEFAULT_MAX_BYTES)
 		details = &ReadToolDetails{Truncation: &truncation}
 	} else if truncation.Truncated {
 		endLineDisplay := startLine + truncation.OutputLines

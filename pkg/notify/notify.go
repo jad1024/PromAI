@@ -126,10 +126,16 @@ type feishuCardHeader struct {
 	Title    feishuCardText `json:"title"`
 	Template string         `json:"template"`
 }
+type feishuCardField struct {
+	IsShort bool           `json:"is_short"`
+	Text    feishuCardText `json:"text"`
+}
+
 type feishuCardElement struct {
-	Tag      string           `json:"tag"`
-	Text     *feishuCardText  `json:"text,omitempty"`
-	Elements []feishuCardText `json:"elements,omitempty"`
+	Tag      string            `json:"tag"`
+	Text     *feishuCardText   `json:"text,omitempty"`
+	Elements []feishuCardText  `json:"elements,omitempty"`
+	Fields   []feishuCardField `json:"fields,omitempty"`
 }
 type feishuCard struct {
 	Config   feishuCardConfig    `json:"config"`
@@ -395,6 +401,209 @@ func SendFeishuInspectionAnalysisCard(ctx context.Context, config FeishuConfig, 
 	}
 	payload := feishuCardMessage{MsgType: "interactive", Card: card}
 	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("JSON编码失败: %v", err)
+	}
+	return postFeishuMessage(ctx, config, jsonData)
+}
+
+// AggCardKV 聚合卡片的元信息项，以两列 key-value 网格展示。
+type AggCardKV struct {
+	Label string // 标签（如 时间窗口 / 降噪效果）
+	Value string // 值
+}
+
+// AggCardItem 聚合卡片里的单条实例明细：实例名 + 当前值 + 热力色。
+type AggCardItem struct {
+	Instance string // 实例标识（如 192.168.2.170:9100）
+	Value    string // 已格式化的值（如 100% / 98.57%）
+	Color    string // 数值热力色：red/orange/green/grey，空=不着色
+}
+
+// AggCardGroup 按 alertname（或所选分组维度）聚合后的一组明细。
+type AggCardGroup struct {
+	Title         string        // 组标题（alertname，只展示一次）
+	SeverityLabel string        // 组内最高级别：致命/警告/信息
+	SeverityColor string        // 分组级别徽章色：red/orange/blue
+	Items         []AggCardItem // 组内实例明细
+}
+
+// AggCardHeaderTag 卡片 2.0 标题后缀徽章（text_tag_list）。
+type AggCardHeaderTag struct {
+	Text  string
+	Color string // red/orange/blue/turquoise/green/grey 等飞书颜色枚举
+}
+
+// ===== 飞书卡片 JSON 2.0 结构（支持 <font color> / <text_tag>，1.0 结构保留给其他通知）=====
+type feishuCardV2Text struct {
+	Tag     string `json:"tag"`
+	Content string `json:"content"`
+}
+type feishuCardV2Tag struct {
+	Tag   string           `json:"tag"`
+	Text  feishuCardV2Text `json:"text"`
+	Color string           `json:"color"`
+}
+type feishuCardV2Summary struct {
+	Content string `json:"content"`
+}
+type feishuCardV2Config struct {
+	UpdateMulti bool                `json:"update_multi"`
+	WidthMode   string              `json:"width_mode"`
+	Summary     feishuCardV2Summary `json:"summary"`
+}
+type feishuCardV2Header struct {
+	Title       feishuCardV2Text  `json:"title"`
+	Subtitle    *feishuCardV2Text `json:"subtitle,omitempty"`
+	Template    string            `json:"template"`
+	TextTagList []feishuCardV2Tag `json:"text_tag_list,omitempty"`
+}
+type feishuCardV2Element struct {
+	Tag       string `json:"tag"`
+	Content   string `json:"content,omitempty"`
+	Margin    string `json:"margin,omitempty"`
+	TextSize  string `json:"text_size,omitempty"`
+	TextAlign string `json:"text_align,omitempty"`
+}
+type feishuCardV2Body struct {
+	Elements []feishuCardV2Element `json:"elements"`
+}
+type feishuCardV2 struct {
+	Schema string             `json:"schema"`
+	Config feishuCardV2Config `json:"config"`
+	Header feishuCardV2Header `json:"header"`
+	Body   feishuCardV2Body   `json:"body"`
+}
+type feishuCardMessageV2 struct {
+	MsgType string       `json:"msg_type"`
+	Card    feishuCardV2 `json:"card"`
+}
+
+// coloredText 生成卡片 2.0 的着色文本片段。
+func coloredText(color, text string) string {
+	if color == "" {
+		return text
+	}
+	return fmt.Sprintf("<font color='%s'>%s</font>", color, text)
+}
+
+// BuildFeishuAggregationCardJSON 生成卡片 2.0 的 JSON 载荷。
+// 方案 C：header 按级别着色 + 标题后缀徽章（级别/通知条数）；
+// 分组标题带级别标签；值按阈值热力色 <font color> 渲染。
+func BuildFeishuAggregationCardJSON(title, headerTemplate string, headerTags []AggCardHeaderTag, meta []AggCardKV, groups []AggCardGroup, aiSummary string) ([]byte, error) {
+	if headerTemplate == "" {
+		headerTemplate = "orange"
+	}
+	subtitle := ""
+	for _, kv := range meta {
+		if kv.Label == "降噪效果" {
+			subtitle = kv.Value
+			break
+		}
+	}
+	header := feishuCardV2Header{
+		Title:    feishuCardV2Text{Tag: "plain_text", Content: title},
+		Template: headerTemplate,
+	}
+	if subtitle != "" {
+		header.Subtitle = &feishuCardV2Text{Tag: "plain_text", Content: subtitle}
+	}
+	for i, t := range headerTags {
+		if i >= 3 { // 飞书最多 3 个标题后缀标签
+			break
+		}
+		header.TextTagList = append(header.TextTagList, feishuCardV2Tag{
+			Tag:   "text_tag",
+			Text:  feishuCardV2Text{Tag: "plain_text", Content: t.Text},
+			Color: t.Color,
+		})
+	}
+
+	elements := make([]feishuCardV2Element, 0, len(groups)*2+5)
+	if len(meta) > 0 {
+		var metaMD strings.Builder
+		for i, kv := range meta {
+			if i > 0 {
+				if i%2 == 0 {
+					metaMD.WriteString("\n")
+				} else {
+					metaMD.WriteString("　　") // 全角空格分隔两列
+				}
+			}
+			metaMD.WriteString(coloredText("grey", kv.Label) + " " + kv.Value)
+		}
+		elements = append(elements, feishuCardV2Element{
+			Tag: "markdown", Content: metaMD.String(), TextSize: "normal", Margin: "0px 0px 8px 0px",
+		})
+	}
+
+	for _, g := range groups {
+		if len(g.Items) == 0 {
+			continue
+		}
+		elements = append(elements, feishuCardV2Element{Tag: "hr"})
+		head := fmt.Sprintf("**%s**", g.Title)
+		if g.SeverityLabel != "" && g.SeverityColor != "" {
+			head += fmt.Sprintf(" <text_tag color='%s'>%s</text_tag>", g.SeverityColor, g.SeverityLabel)
+		}
+		head += fmt.Sprintf(" · %d 个实例", len(g.Items))
+		elements = append(elements, feishuCardV2Element{Tag: "markdown", Content: head, TextSize: "normal"})
+
+		var detail strings.Builder
+		for _, it := range g.Items {
+			instance := it.Instance
+			if instance == "" {
+				instance = "—"
+			}
+			detail.WriteString("• " + instance)
+			if it.Value != "" {
+				detail.WriteString("　" + coloredText(it.Color, it.Value))
+			}
+			detail.WriteString("\n")
+		}
+		elements = append(elements, feishuCardV2Element{
+			Tag: "markdown", Content: strings.TrimRight(detail.String(), "\n"), TextSize: "normal",
+		})
+	}
+
+	if strings.TrimSpace(aiSummary) != "" {
+		md := feishuMD(aiSummary)
+		const maxRunes = 2000
+		if r := []rune(md); len(r) > maxRunes {
+			md = string(r[:maxRunes]) + "\n\n**…（AI 摘要过长已截断）**"
+		}
+		elements = append(elements,
+			feishuCardV2Element{Tag: "hr"},
+			feishuCardV2Element{Tag: "markdown", Content: "**🤖 AI 根因分析**\n" + md, TextSize: "normal"},
+		)
+	}
+	elements = append(elements, feishuCardV2Element{
+		Tag: "markdown", Content: coloredText("grey", "PromAI · 告警聚合"), TextSize: "notation", Margin: "8px 0px 0px 0px",
+	})
+
+	card := feishuCardV2{
+		Schema: "2.0",
+		Config: feishuCardV2Config{
+			UpdateMulti: true,
+			WidthMode:   "fill",
+			Summary:     feishuCardV2Summary{Content: title},
+		},
+		Header: header,
+		Body:   feishuCardV2Body{Elements: elements},
+	}
+	return json.Marshal(feishuCardMessageV2{MsgType: "interactive", Card: card})
+}
+
+// SendFeishuAggregationCard 推送"告警聚合适配器"生成的聚合卡片（卡片 JSON 2.0）。
+func SendFeishuAggregationCard(ctx context.Context, config FeishuConfig, title, headerTemplate string, headerTags []AggCardHeaderTag, meta []AggCardKV, groups []AggCardGroup, aiSummary string) error {
+	if !config.Enabled {
+		log.Printf("飞书通知未启用，跳过聚合卡片发送")
+		return nil
+	}
+	if config.Webhook == "" {
+		return fmt.Errorf("飞书 webhook 未配置")
+	}
+	jsonData, err := BuildFeishuAggregationCardJSON(title, headerTemplate, headerTags, meta, groups, aiSummary)
 	if err != nil {
 		return fmt.Errorf("JSON编码失败: %v", err)
 	}

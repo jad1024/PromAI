@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"PromAI/pkg/alerting/aggnotify"
 	"PromAI/pkg/config"
 	"PromAI/pkg/database"
 	"PromAI/pkg/metrics"
@@ -150,6 +151,12 @@ func main() {
 
 	// 启动外部告警源（n9e/华为云）规则周期同步
 	startExternalSyncScheduler()
+
+	// 启动业务 API 主动拨测引擎（定时探测并按监听器写回结果）
+	startProbeEngine()
+
+	// 启动告警聚合适配器引擎（窗口收集 → 合并卡片 → 可插拔渠道适配器）
+	aggnotify.DefaultEngine.Start()
 
 	// 启动告警子系统（evaluator + dispatcher + notifier）
 	if a, err := startAlerting(); err != nil {

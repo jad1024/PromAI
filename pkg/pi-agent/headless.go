@@ -33,12 +33,25 @@ import (
 // 给出任务上下文与输出要求，剩下的交给 Agent 自行取证分析。
 // =============================================================================
 
+// HeadlessMaxTurns 无头分析的最大 LLM 轮次上限。
+// 工具调用型 agent 每轮都会把完整历史重发给模型，轮次失控会导致 token 爆炸；
+// 这里给后台无头分析设一个保守上限，交互式会话不受影响。
+const HeadlessMaxTurns = 12
+
+// HeadlessDefaultTimeout 无头分析的默认超时。
+// reasoning 模型（如 qwen3-max）+ 真实业务快照（十几个资源、含流量/CPU/内存）单次生成
+// 常需 60~120s，90s 偏短会误杀（模型已输出上千 token 却被掐断）。
+// 180s 兼顾“跑得完真实分析”与“异常时及时止损”；超时不重试（见 ClassifyError）。
+const HeadlessDefaultTimeout = 180 * time.Second
+
 // HeadlessResult 无头 AI 调用的结果
 type HeadlessResult struct {
 	Text      string        // AI 完整响应文本（已剔除 think/skill 标记）
 	ModelName string        // 实际使用的模型名
 	Duration  time.Duration // 耗时
 	Error     string        // 模型层错误（如非空则 Text 可能不完整）
+	Usage     ai.Usage      // 本次调用累计 token 用量（跨所有轮次）
+	Turns     int           // 实际执行的 LLM 轮次数
 }
 
 // DefaultAgentHandler 全局 AI Agent 句柄，由 main.go 在 setupRoutes 时赋值，
@@ -71,7 +84,7 @@ func (h *AgentHandler) llmBreakerKey() llm.BreakerKey {
 }
 
 // RunHeadless 执行一次无头 Prompt（不创建 HTTP 会话），收集完整响应文本。
-// timeout <= 0 时使用默认 90s。
+// timeout <= 0 时使用默认 HeadlessDefaultTimeout（180s）。
 //
 //  resilience 策略（不修改 pi SDK，全部在外层完成）：
 //   - 熔断：调用前检查 DefaultBreaker；OPEN 时直接拒绝，不发起 HTTP 请求。
@@ -119,6 +132,34 @@ func (h *AgentHandler) RunHeadless(ctx context.Context, prompt string, timeout t
 	return res, llm.FormatRetryError(err, attempts)
 }
 
+// FillTokenUsage 把 HeadlessResult 的 token 用量填入 AI 分析记录。
+// 若模型未返回 usage（部分兼容接口不支持），基于 prompt/result 字符数做保守估算，
+// 并置 TokensEstimated=true 以便区分真实统计与估算。
+// 导出供 main 包的诊断入口（如 ELB AI 分析）复用同一套统计口径。
+func FillTokenUsage(rec *database.AiAnalysisRecord, res *HeadlessResult) {
+	if res == nil {
+		return
+	}
+	u := res.Usage
+	if u.TotalTokens > 0 || u.Input > 0 || u.Output > 0 {
+		rec.PromptTokens = u.Input
+		rec.CompletionTokens = u.Output
+		rec.TotalTokens = u.TotalTokens
+		if rec.TotalTokens == 0 {
+			rec.TotalTokens = u.Input + u.Output
+		}
+		rec.CostEst = u.Cost.Total
+		rec.TokensEstimated = false
+		return
+	}
+	// 兜底估算：中文为主按 ~1.6 字符/token，英文按 ~4，取折中 2.4。
+	const charsPerToken = 2.4
+	rec.PromptTokens = int(float64(len([]rune(rec.Prompt))) / charsPerToken)
+	rec.CompletionTokens = int(float64(len([]rune(rec.Result))) / charsPerToken)
+	rec.TotalTokens = rec.PromptTokens + rec.CompletionTokens
+	rec.TokensEstimated = true
+}
+
 // currentModelName 返回当前默认模型名，仅用于熔断拒绝时填充结果对象。
 func (h *AgentHandler) currentModelName() string {
 	if h == nil || h.config == nil {
@@ -136,8 +177,10 @@ func (h *AgentHandler) runHeadlessOnce(ctx context.Context, prompt string, timeo
 	if ag == nil {
 		return nil, fmt.Errorf("未配置 AI 模型，无法执行无头分析")
 	}
+	// 关键：限制无头分析的 LLM 轮次，避免工具调用死循环烧 token。
+	ag.SetMaxTurns(HeadlessMaxTurns)
 	if timeout <= 0 {
-		timeout = 90 * time.Second
+		timeout = HeadlessDefaultTimeout
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -148,6 +191,9 @@ func (h *AgentHandler) runHeadlessOnce(ctx context.Context, prompt string, timeo
 
 	var sb strings.Builder
 	var runErr error
+	var usage ai.Usage
+	var turns int
+	var stoppedByMaxTurns bool
 	done := make(chan struct{})
 
 	unsub := ag.Subscribe(func(event agent.AgentEvent) {
@@ -169,6 +215,10 @@ func (h *AgentHandler) runHeadlessOnce(ctx context.Context, prompt string, timeo
 				}
 			}
 		case *agent.AgentEventEnd:
+			// 收集跨轮次累计的 token 用量；轮次上限触发时标记，便于上层记录。
+			usage = e.Usage
+			turns = e.Turns
+			stoppedByMaxTurns = e.StopReason == "max_turns"
 			close(done)
 		}
 	})
@@ -186,14 +236,20 @@ func (h *AgentHandler) runHeadlessOnce(ctx context.Context, prompt string, timeo
 
 	res.Duration = time.Since(started)
 	res.Text = strings.TrimSpace(stripSkillMarkers(sb.String()))
+	res.Usage = usage
+	res.Turns = turns
 	if runErr != nil {
 		res.Error = runErr.Error()
 		return res, runErr
 	}
+	if stoppedByMaxTurns {
+		res.Error = fmt.Sprintf("达到最大轮次限制（%d 轮），已强制结束", HeadlessMaxTurns)
+	}
 	if res.Text == "" {
 		return res, fmt.Errorf("AI 无头分析无返回内容")
 	}
-	log.Printf("[PiAgent] 无头分析完成: 模型=%s 耗时=%v 文本=%dB", modelName, res.Duration, len(res.Text))
+	log.Printf("[PiAgent] 无头分析完成: 模型=%s 耗时=%v 轮次=%d token(输入=%d 输出=%d 缓存读=%d 合计=%d) 文本=%dB",
+		modelName, res.Duration, res.Turns, usage.Input, usage.Output, usage.CacheRead, usage.TotalTokens, len(res.Text))
 	return res, nil
 }
 
@@ -231,6 +287,7 @@ func (h *AgentHandler) AnalyzeInspectionWithPrompt(ctx context.Context, data *re
 			rec.Status = "failed"
 			rec.Error = err.Error()
 		}
+		FillTokenUsage(&rec, res)
 		if err := h.db.Create(&rec).Error; err != nil {
 			log.Printf("[PiAgent] 保存巡检 AI 分析记录失败: %v", err)
 		} else {
@@ -488,6 +545,7 @@ func (h *AgentHandler) AnalyzeAlertAndRecord(ctx context.Context, rule *database
 			rec.Status = "failed"
 			rec.Error = err.Error()
 		}
+		FillTokenUsage(&rec, res)
 		if err := h.db.Create(&rec).Error; err != nil {
 			log.Printf("[PiAgent] 保存告警 AI 分析记录失败: %v", err)
 		} else {
@@ -522,6 +580,7 @@ func (h *AgentHandler) AnalyzeExternalAlertAndRecord(ctx context.Context, source
 			rec.Status = "failed"
 			rec.Error = err.Error()
 		}
+		FillTokenUsage(&rec, res)
 		if e := h.db.Create(&rec).Error; e != nil {
 			log.Printf("[PiAgent] 保存外部告警 AI 分析记录失败: %v", e)
 		} else {

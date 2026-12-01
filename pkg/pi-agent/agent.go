@@ -390,10 +390,10 @@ func (h *AgentHandler) newAgent(modelName string) (*agent.Agent, string) {
 		llmAPIKey = os.Getenv("LLM_API_KEY")
 	}
 
-	if len(llmAPIKey) > 0 {
-		log.Printf("[DEBUG] API key len=%d prefix=%s suffix=%s", len(llmAPIKey), llmAPIKey[:4], llmAPIKey[len(llmAPIKey)-4:])
-	} else {
-		log.Printf("[DEBUG] API key is EMPTY")
+	// 不再打印 API key 的前后缀：日志泄露凭据片段属于安全隐患。
+	// 仅在缺失时给出提示（不含任何敏感值）。
+	if llmAPIKey == "" {
+		log.Printf("[PiAgent] 警告：模型 %s 未配置 API key", mc.Name)
 	}
 
 	systemPrompt := BuildSystemPrompt(h.config, h.db, h.skills)

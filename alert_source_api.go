@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"PromAI/pkg/alerting/aggnotify"
 	"PromAI/pkg/alerting/sync"
 	"PromAI/pkg/alerting/webhook"
 	"PromAI/pkg/database"
@@ -276,11 +277,16 @@ func upsertExternalAlert(ctx context.Context, ev *webhook.AlertEvent, source *da
 			log.Printf("[ExternalWebhook] 写入外部告警历史失败: %v", err)
 		}
 
-		if source.NotifyEnabled {
-			go safeNotifyExternal(ev, source, "告警触发")
-		}
-		if source.AIAnalysisEnabled && piagent.DefaultAgentHandler != nil && piagent.DefaultAgentHandler.AIEnabled() {
-			go safeAnalyzeExternal(ev, source, fp)
+		// 聚合通知适配器：命中规则的事件投入窗口，由引擎到期合并推送；
+		// 命中后跳过逐条通知与逐条 AI，避免刷屏和重复烧 token（AI 由规则开关独立控制）。
+		aggregated := aggnotify.DefaultEngine.Ingest(ev, source)
+		if !aggregated {
+			if source.NotifyEnabled {
+				go safeNotifyExternal(ev, source, "告警触发")
+			}
+			if source.AIAnalysisEnabled && piagent.DefaultAgentHandler != nil && piagent.DefaultAgentHandler.AIEnabled() {
+				go safeAnalyzeExternal(ev, source, fp)
+			}
 		}
 	}
 	return nil
@@ -531,7 +537,7 @@ func (a *AdminAPI) handleAlertSourceByID(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 子路径分派：/sync 手动同步
+	// 子路径分派：/sync 手动同步规则
 	if strings.HasSuffix(r.URL.Path, "/sync") && r.Method == "POST" {
 		a.handleAlertSourceSync(w, r, id)
 		return

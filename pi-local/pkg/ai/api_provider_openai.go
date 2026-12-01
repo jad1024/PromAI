@@ -2,7 +2,9 @@ package ai
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,8 +22,26 @@ type OpenAICompletionsProvider struct {
 // NewOpenAICompletionsApiProvider 创建新的提供者
 func NewOpenAICompletionsApiProvider() *OpenAICompletionsProvider {
 	return &OpenAICompletionsProvider{
-		client: &http.Client{Timeout: 120 * time.Second},
+		client: newStreamHTTPClient(""),
 	}
+}
+
+// newStreamHTTPClient 构造用于 SSE 流式响应的 HTTP 客户端。
+//
+// 关键：不要设置 http.Client.Timeout —— 它会把「读取完整 SSE body」也算进总超时，
+// reasoning 模型（如 qwen3-max）+ 长 thinking 逐 token 生成很容易超过固定 120s，
+// 触发 "parse stream: context deadline exceeded (Client.Timeout ... while reading body)"。
+// 改为只用 ResponseHeaderTimeout 限制等待首字节的时间（检测卡死连接），
+// 整体请求时长交给绑定到 http.Request 的 context（无头分析 runCtx / 请求 ctx）控制。
+func newStreamHTTPClient(proxyURL string) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyURL != "" {
+		if parsedURL, err := url.Parse(proxyURL); err == nil {
+			transport.Proxy = http.ProxyURL(parsedURL)
+		}
+	}
+	transport.ResponseHeaderTimeout = 60 * time.Second // 只限制首字节等待，不限制流式 body 读取
+	return &http.Client{Transport: transport}
 }
 
 func (p *OpenAICompletionsProvider) GetAPI() ModelApi {
@@ -94,11 +114,15 @@ func (p *OpenAICompletionsProvider) StreamSimple(
 		apiKey = getEnvApiKey(model.GetProvider())
 	}
 	streamOptions := &StreamOptions{
+		Ctx:             opts.Ctx,
 		APIKey:          apiKey,
 		Headers:         opts.Headers,
 		MaxTokens:       opts.MaxTokens,
 		Temperature:     opts.Temperature,
 		ReasoningEffort: string(opts.ReasoningEffort),
+		Transport:       opts.Transport,
+		SessionID:       opts.SessionID,
+		MaxRetryDelayMs: opts.MaxRetryDelayMs,
 	}
 	return p.Stream(model, ctx, streamOptions)
 }
@@ -123,17 +147,7 @@ func (p *OpenAICompletionsProvider) doStream(
 
 	client := p.client
 	if proxyURL := model.GetProxyURL(); proxyURL != "" {
-		parsedURL, err := url.Parse(proxyURL)
-		if err != nil {
-			log.Printf("[DEBUG] parse proxy URL failed: %v", err)
-			return fmt.Errorf("parse proxy URL failed: %w", err)
-		}
-		client = &http.Client{
-			Timeout: 120 * time.Second,
-			Transport: &http.Transport{
-				Proxy: http.ProxyURL(parsedURL),
-			},
-		}
+		client = newStreamHTTPClient(proxyURL)
 	}
 
 	log.Printf("[DEBUG] doStream sending request...")
@@ -172,7 +186,13 @@ func (p *OpenAICompletionsProvider) buildRequest(
 	log.Printf("[DEBUG] buildRequest URL: %s", model.GetBaseURL()+"/chat/completions")
 	log.Printf("[DEBUG] buildRequest Body: %s", string(body))
 
-	req, err := http.NewRequest("POST", model.GetBaseURL()+"/chat/completions", strings.NewReader(string(body)))
+	// 关键：把外层 context 绑定到 HTTP 请求，这样无头分析的超时/取消能真正中断
+	// SSE 流式 body 的读取，避免只能靠 http.Client.Timeout 硬等待到超时。
+	reqCtx := opts.Ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, "POST", model.GetBaseURL()+"/chat/completions", strings.NewReader(string(body)))
 	if err != nil {
 		log.Printf("[DEBUG] buildRequest NewRequest error: %v", err)
 		return nil, err
@@ -180,7 +200,7 @@ func (p *OpenAICompletionsProvider) buildRequest(
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
-	log.Printf("[DEBUG] buildRequest Authorization: Bearer %s...", apiKey[:min(len(apiKey), 8)])
+	// 安全：不打印 API key（含前后缀），避免 key 泄露到日志。
 
 	// 合并模型头部
 	for k, v := range model.GetHeaders() {
@@ -389,6 +409,10 @@ func (p *OpenAICompletionsProvider) processStream(
 		}
 		if err != nil {
 			log.Printf("[DEBUG] processStream parse error: %v", err)
+			// 区分 context 取消/超时与真正的流解析错误，给出可操作的中文提示。
+			if ctxErr := streamCtxErr(err); ctxErr != "" {
+				return fmt.Errorf("LLM 流式响应中断（%s），可尝试降低 max_tokens 或关闭 thinking 后重试: %w", ctxErr, err)
+			}
 			return fmt.Errorf("parse stream: %w", err)
 		}
 
@@ -701,6 +725,32 @@ type ChatCompletionChunk struct {
 		TotalTokens      int `json:"total_tokens"`
 		CachedTokens     int `json:"cached_tokens"`
 	} `json:"usage"`
+}
+
+// streamCtxErr 从流式读取错误中识别 context 取消/超时，返回可操作的中文原因。
+// 返回空字符串表示不是 context 类错误。
+func streamCtxErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "请求被取消"
+	}
+	msg := strings.ToLower(err.Error())
+	// net/http 在 Client.Timeout 或 context 取消时返回的包装文本
+	if strings.Contains(msg, "context deadline exceeded") {
+		return "请求超时"
+	}
+	if strings.Contains(msg, "context canceled") {
+		return "请求被取消"
+	}
+	if strings.Contains(msg, "client.timeout") || strings.Contains(msg, "while reading body") {
+		return "读取响应体超时"
+	}
+	return ""
 }
 
 // SSEParser SSE 解析器

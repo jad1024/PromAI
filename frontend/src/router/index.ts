@@ -24,6 +24,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '告警驱动巡检', icon: 'Connection' },
   },
   {
+    path: '/business-topology',
+    name: 'BusinessTopology',
+    component: () => import('../views/BusinessTopology.vue'),
+    meta: { title: '业务透视', icon: 'Share' },
+  },
+  {
     path: '/bi',
     name: 'BI',
     component: () => import('../views/BI.vue'),
@@ -175,6 +181,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '事件聚合', icon: 'Files' },
   },
   {
+    path: '/aggregation-notify',
+    name: 'AggregationNotify',
+    component: () => import('../views/AggregationNotify.vue'),
+    meta: { title: '聚合通知规则', icon: 'Files' },
+  },
+  {
     path: '/log-analysis',
     name: 'LogAnalysis',
     component: () => import('../views/LogAnalysis.vue'),
@@ -191,6 +203,12 @@ const routes: RouteRecordRaw[] = [
     name: 'UserManual',
     component: () => import('../views/UserManual.vue'),
     meta: { title: '使用手册', icon: 'Reading' },
+  },
+  {
+    path: '/autoscaling',
+    name: 'AutoScaling',
+    component: () => import('../views/AutoScaling.vue'),
+    meta: { title: '弹性伸缩 AS', icon: 'Sort' },
   },
 ]
 

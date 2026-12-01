@@ -436,6 +436,20 @@ func (a *AdminAPI) RegisterHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/promai/ai/skills/", logged(auth(a.handleAISkillByName)))
 	log.Printf("[AdminAPI] Skills 路由已注册: manifest/stats/skills/skills/")
 	// PromAI 核心链路 + AI 效果评估
+	// 业务透视：华为云资源树（BU→项目→ELB→后端组→主机）
+	mux.HandleFunc("/api/promai/huawei/configs", logged(auth(a.handleHuaweiConfigs)))
+	mux.HandleFunc("/api/promai/huawei/configs/", logged(auth(a.handleHuaweiConfigByID)))
+	mux.HandleFunc("/api/promai/huawei/test", logged(auth(a.handleHuaweiTest)))
+	mux.HandleFunc("/api/promai/huawei/topology", logged(auth(a.handleHuaweiTopology)))
+	mux.HandleFunc("/api/promai/huawei/metrics", logged(auth(a.handleHuaweiMetrics)))
+	mux.HandleFunc("/api/promai/huawei/ai-analyze", logged(auth(a.handleHuaweiAIAnalyze)))
+	// 业务 API 主动拨测：配置 CRUD / 结果查询 / 手动触发
+	mux.HandleFunc("/api/promai/probe/configs", logged(auth(a.handleProbeConfigs)))
+	mux.HandleFunc("/api/promai/probe/results", logged(auth(a.handleProbeResults)))
+	mux.HandleFunc("/api/promai/probe/run", logged(auth(a.handleProbeRun)))
+	mux.HandleFunc("/api/promai/probe/targets", logged(auth(a.handleProbeTargets)))
+	mux.HandleFunc("/api/promai/probe/settings", logged(auth(a.handleProbeSettings)))
+
 	mux.HandleFunc("/api/promai/pipeline/overview", logged(auth(a.handlePipelineOverview)))
 	mux.HandleFunc("/api/promai/ai/feedback", logged(auth(a.handleAIFeedback)))
 	mux.HandleFunc("/api/promai/ai/feedback/sources", logged(auth(a.handleAIFeedbackSources)))
@@ -482,6 +496,10 @@ func (a *AdminAPI) RegisterHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/promai/alert-sources", logged(auth(a.handleAlertSources)))
 	mux.HandleFunc("/api/promai/alert-sources/", logged(auth(a.handleAlertSourceByID)))
 
+	// 聚合通知规则（适配器 + 按规则 AI 开关）
+	mux.HandleFunc("/api/promai/aggregation-notify-rules", logged(auth(a.handleAggregationNotifyRules)))
+	mux.HandleFunc("/api/promai/aggregation-notify-rules/", logged(auth(a.handleAggregationNotifyRuleByID)))
+
 	// ===== 灭火图（Firemap）：场景层 · 服务树健康分与 FlashAI 定向诊断 ==========
 	a.registerFiremapHandlers(mux)
 	a.registerFiremapExtraHandlers(mux)
@@ -491,6 +509,9 @@ func (a *AdminAPI) RegisterHandlers(mux *http.ServeMux) {
 
 	// ===== 日志分析 / 链路分析（VictoriaLogs + traceId 串联） =====
 	a.registerLogAnalysisHandlers(mux)
+
+	// ===== 服务依赖图（从日志 traceId 聚合业务间上下游） =====
+	a.registerServiceDependencyHandlers(mux)
 
 	log.Printf("[AdminAPI] 管理接口已注册")
 }
@@ -3288,8 +3309,8 @@ func (a *AdminAPI) handleDashboardHealthTrend(w http.ResponseWriter, r *http.Req
 		Alerts       int    `gorm:"column:alerts"`
 	}
 	database.DB.Model(&database.ReportRecord{}).
-		Select("strftime('%Y-%m-%d', created_at) AS day, " +
-			"SUM(total_metrics) AS total_metrics, SUM(critical_count) AS critical, " +
+		Select("strftime('%Y-%m-%d', created_at) AS day, "+
+			"SUM(total_metrics) AS total_metrics, SUM(critical_count) AS critical, "+
 			"SUM(warning_count) AS warning, SUM(alert_count) AS alerts").
 		Where("created_at >= ?", since).
 		Group("day").Order("day asc").Scan(&rows)
